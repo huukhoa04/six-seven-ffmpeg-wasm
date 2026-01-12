@@ -29,18 +29,13 @@ function App() {
   };
 
   const load = async () => {
-    const baseURL = "https://unpkg.com/@ffmpeg/core-mt@0.12.6/dist/esm";
+    const baseURLMT = "https://unpkg.com/@ffmpeg/core-mt@0.12.10/dist/esm";
+    const baseURLSingle = "https://unpkg.com/@ffmpeg/core@0.12.10/dist/esm";
     const ffmpeg = ffmpegRef.current;
     if (!ffmpeg) return;
 
     try {
       setLoadingFFmpeg(true);
-
-      if (!window.crossOriginIsolated) {
-        throw new Error(
-          "Cross-Origin Isolation is not enabled. Multithreading requires secure headers."
-        );
-      }
 
       ffmpeg.on("log", ({ message }) => {
         if (messageRef.current) messageRef.current.innerHTML = message;
@@ -50,46 +45,89 @@ function App() {
         setProgress(Math.round(progress * 100));
       });
 
-      const coreUrl = `${baseURL}/ffmpeg-core.js`;
-      const wasmUrl = `${baseURL}/ffmpeg-core.wasm`;
-      const workerUrl = `${baseURL}/ffmpeg-core.worker.js`;
+      // Helper to fetch assets and load into ffmpeg. If useWorker is true, attempts to fetch worker too.
+      let coreBlobUrl: string | null = null;
+      let wasmBlobUrl: string | null = null;
+      let workerBlobUrl: string | null = null;
+      const tryLoad = async (baseURL: string, useWorker: boolean) => {
+        const coreUrl = `${baseURL}/ffmpeg-core.js`;
+        const wasmUrl = `${baseURL}/ffmpeg-core.wasm`;
 
-      const [coreResp, wasmResp, workerResp] = await Promise.all([
-        fetch(coreUrl),
-        fetch(wasmUrl),
-        fetch(workerUrl),
-      ]);
+        const coreResp = await fetch(coreUrl);
+        const wasmResp = await fetch(wasmUrl);
 
-      if (!coreResp.ok || !wasmResp.ok || !workerResp.ok)
-        throw new Error("Failed to fetch FFmpeg core, wasm, or worker");
+        if (!coreResp.ok || !wasmResp.ok)
+          throw new Error("Failed to fetch FFmpeg core or wasm");
 
-      const [coreText, wasmBuffer, workerText] = await Promise.all([
-        coreResp.text(),
-        wasmResp.arrayBuffer(),
-        workerResp.text(),
-      ]);
+        const [coreText, wasmBuffer] = await Promise.all([
+          coreResp.text(),
+          wasmResp.arrayBuffer(),
+        ]);
 
-      const coreBlobUrl = URL.createObjectURL(
-        new Blob([coreText], { type: "text/javascript" })
-      );
-      const wasmBlobUrl = URL.createObjectURL(
-        new Blob([wasmBuffer], { type: "application/wasm" })
-      );
-      const workerBlobUrl = URL.createObjectURL(
-        new Blob([workerText], { type: "text/javascript" })
-      );
+        coreBlobUrl = URL.createObjectURL(
+          new Blob([coreText], { type: "text/javascript" })
+        );
+        wasmBlobUrl = URL.createObjectURL(
+          new Blob([wasmBuffer], { type: "application/wasm" })
+        );
 
-      await ffmpeg.load({
-        coreURL: coreBlobUrl,
-        wasmURL: wasmBlobUrl,
-        workerURL: workerBlobUrl,
-      });
-      setLoaded(true);
+        if (useWorker) {
+          const workerUrl = `${baseURL}/ffmpeg-core.worker.js`;
+          const workerResp = await fetch(workerUrl);
+          if (!workerResp.ok) throw new Error("Failed to fetch FFmpeg worker");
+          const workerText = await workerResp.text();
+          workerBlobUrl = URL.createObjectURL(
+            new Blob([workerText], { type: "text/javascript" })
+          );
 
+          await ffmpeg.load({
+            coreURL: coreBlobUrl,
+            wasmURL: wasmBlobUrl,
+            workerURL: workerBlobUrl,
+          });
+        } else {
+          await ffmpeg.load({ coreURL: coreBlobUrl, wasmURL: wasmBlobUrl });
+        }
+      };
+
+      let loadedSuccessfully = false;
+
+      // Prefer multithreaded core if Cross-Origin Isolation is enabled; otherwise fall back.
+      if (window.crossOriginIsolated) {
+        try {
+          await tryLoad(baseURLMT, true);
+          loadedSuccessfully = true;
+          setLoaded(true);
+          if (messageRef.current)
+            messageRef.current.innerText = "Multithread core loaded.";
+        } catch (err) {
+          console.warn(
+            "Multithread load failed, falling back to single-thread:",
+            err
+          );
+          if (messageRef.current)
+            messageRef.current.innerText =
+              "Multithread load failed. Falling back to single-thread core.";
+        }
+      } else {
+        if (messageRef.current)
+          messageRef.current.innerText =
+            "Cross-Origin Isolation not enabled. Using single-thread core.";
+      }
+
+      if (!loadedSuccessfully) {
+        // Try single-threaded core as a fallback
+        await tryLoad(baseURLSingle, false);
+        setLoaded(true);
+        if (messageRef.current)
+          messageRef.current.innerText = "Single-thread core loaded.";
+      }
+
+      // Clean up created blob URLs
       setTimeout(() => {
-        URL.revokeObjectURL(coreBlobUrl);
-        URL.revokeObjectURL(wasmBlobUrl);
-        URL.revokeObjectURL(workerBlobUrl);
+        if (coreBlobUrl) URL.revokeObjectURL(coreBlobUrl);
+        if (wasmBlobUrl) URL.revokeObjectURL(wasmBlobUrl);
+        if (workerBlobUrl) URL.revokeObjectURL(workerBlobUrl);
       }, 10000);
     } catch (err: any) {
       console.error("FFmpeg load error:", err);
